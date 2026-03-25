@@ -38,8 +38,8 @@ When `GGML_BACKEND_DL=ON` is used (as in this build), backends are compiled as s
 
 The NPU kernel operates on **int8** inputs with **int32** accumulation:
 
-- **Weights** (the `src1` tensor in `MUL_MAT`): quantised to int8 with per-row scale factors on first use, then **cached**. Subsequent tokens reuse the cached quantised weights, eliminating re-quantisation overhead. The cache is keyed by the tensor pointer.
-- **Activations** (the `src0` tensor): quantised per-call since they change every token.
+- **Weights** (the `src0` tensor in `MUL_MAT`): quantised to int8 with per-row scale factors on first use, then **cached**. Subsequent tokens reuse the cached quantised weights, eliminating re-quantisation overhead. The cache is keyed by the tensor pointer (stable for model weights across forward passes). If the same pointer is reused with different dimensions (unlikely in practice but possible during model reload), the stale entry is invalidated and re-quantised.
+- **Activations** (the `src1` tensor): quantised per-call since they change every token.
 
 Scale factors are stored alongside the int8 data. After NPU accumulation produces int32 output, the backend dequantises back to float32 using the per-row scales before returning to ggml.
 

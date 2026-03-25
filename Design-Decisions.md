@@ -90,6 +90,16 @@ The tradeoff is that both `.so` files in the same directory are auto-loaded. For
 
 ---
 
+## Weight cache dimension safety
+
+The weight cache is keyed by tensor pointer. This is correct because model weight pointers are stable across forward passes — the same matrix always lives at the same address.
+
+However, a subtle OOB bug existed in the original implementation: `WeightEntry` stored only the quantised data (`quant[M*K]`) and scales, with no record of the M and K values used at quantisation time. If the same pointer were ever seen with different dimensions (e.g. during model reload or in future multi-model scenarios), the cached buffer would be used with the wrong shape, causing an out-of-bounds read at `qa + (m0 + mi) * K`.
+
+The fix adds `cached_m` and `cached_k` to `WeightEntry`. On each cache hit, the stored dimensions are compared against the current call's M and K. A mismatch erases the entry and triggers re-quantisation. In normal single-model inference the stale path is never hit — but it's now safe if it ever is.
+
+---
+
 ## What we tried that didn't work
 
 ### `llama-cli` for benchmarking
