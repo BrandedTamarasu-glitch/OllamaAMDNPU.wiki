@@ -184,15 +184,3 @@ Check KV cache size being allocated:
 ```
 
 ---
-
-## `gh` CLI auth issues (contributor note)
-
-If you have multiple GitHub accounts configured and `gh repo edit` returns 404:
-
-```bash
-# Switch to the repo owner account
-gh auth switch --user BrandedTamarasu-glitch
-
-# Verify
-gh auth status
-```
