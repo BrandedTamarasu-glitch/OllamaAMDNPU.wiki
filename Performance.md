@@ -10,15 +10,17 @@ Tools: `llama-bench -r 1 --no-warmup`, `tools/bench-context.sh`, `tools/bench-po
 
 | Backend | pp=512 | pp=2048 | pp=4096 | pp=8192 | Decode |
 |---------|--------|---------|---------|---------|--------|
-| CPU only | 4.5 t/s | 4.4 t/s | 4.0 t/s | 3.6 t/s | ~4.4 t/s |
-| NPU (4 slots, ub=512) | 10.2 t/s | **12.9 t/s** | 11.7 t/s | 8.9 t/s | ~4.1 t/s |
-| Vulkan iGPU (KHR_coopmat, ngl=99) | 895 t/s | 849 t/s | 776 t/s | 657 t/s | ~43 t/s |
+| CPU only | 4.6 t/s | 4.3 t/s | 4.0 t/s | 3.6 t/s | ~4.4 t/s |
+| NPU 1-col (Phase 5, ub=512) | 10.2 t/s | 12.9 t/s | 11.7 t/s | 8.9 t/s | ~4.1 t/s |
+| **NPU 4-col (Phase 6, ub=512)** | **13.7 t/s** | **19.5 t/s** | **16.2 t/s** | **10.9 t/s** | ~4.1 t/s |
+| Vulkan iGPU (KHR_coopmat, ngl=99) | 833 t/s | 783 t/s | 696 t/s | 609 t/s | ~43 t/s |
 
 ### What the numbers mean
 
-- **NPU is 2–3× faster than CPU** at all context lengths. Peak efficiency is at pp=2048 — exactly one full XDNA2 tile (M=2048).
+- **Phase 6 (4-col, TILE_N=256)** uses all 4 AIE columns in parallel: +35–51% prefill over Phase 5.
+- **NPU is 3–5× faster than CPU** at all context lengths. Peak efficiency at pp=2048 — exactly one full XDNA2 tile (M=2048, TILE_N=256).
 - **NPU degrades at longer context** because attention score matmuls have K=seq_len (variable), which doesn't match any compiled xclbin. Those fall to CPU. At pp=8192, O(n²) CPU attention matmuls dominate runtime.
-- **Vulkan degrades ~27%** from pp=512 to pp=8192 (bandwidth-limited at long sequence). NPU degrades ~13% over the same range — more context-resilient in relative terms, though at much lower absolute speed.
+- **Vulkan degrades ~27%** from pp=512 to pp=8192 (bandwidth-limited at long sequence). NPU 4-col degrades ~21% over the same range — more context-resilient in relative terms.
 - **ub=2048 does not help NPU**: larger CPU-side attention batches (O(n²)) cost more than the benefit from better tile fill. Default ub=512 is optimal.
 - **8k context is viable**: KV cache ≈ 1 GiB + model ≈ 4.6 GiB → 30 GiB system RAM is sufficient.
 
