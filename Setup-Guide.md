@@ -150,66 +150,88 @@ build/bin/libggml-vulkan.so  ← Vulkan iGPU backend
 
 ## 6. Set environment variables
 
-Add to `~/.zshrc` or `~/.bashrc`:
+Use the provided template rather than writing exports by hand — it has inline `make` commands for each xclbin and explains what each variable does:
 
 ```bash
-# Required: tell llama.cpp which backend .so to load
-export GGML_BACKEND_PATH=/path/to/OllamaAMDNPU/build/bin/libggml-xdna.so
+cat tools/env-template.sh
+```
 
-# Slot 1: K=2048 (attention layers)
+Copy the block into your `~/.zshrc` or `~/.bashrc`, then edit the two things that are specific to your machine:
+
+1. **`REPO`** — path to where you cloned OllamaAMDNPU
+2. **xclbin paths** — where you put the `.xclbin` and `_sequence.bin` files from step 4
+
+```bash
+# Example — adjust paths to match your system
+REPO=~/OllamaAMDNPU
+
+export GGML_BACKEND_PATH=$REPO/build/bin/libggml-xdna.so
+
 export GGML_XDNA_XCLBIN_PATH=~/xclbin/k2048.xclbin
 export GGML_XDNA_INSTR_PATH=~/xclbin/k2048_sequence.bin
 export GGML_XDNA_TILE_M=2048
 export GGML_XDNA_TILE_K=2048
 export GGML_XDNA_TILE_N=64
+# ... (slots 2–4 follow the same pattern — see env-template.sh for all 4)
 
-# Slot 2: K=4096
-export GGML_XDNA_XCLBIN_PATH_2=~/xclbin/k4096.xclbin
-export GGML_XDNA_INSTR_PATH_2=~/xclbin/k4096_sequence.bin
-export GGML_XDNA_TILE_K2=4096
-export GGML_XDNA_TILE_M2=2048
-export GGML_XDNA_TILE_N2=64
-
-# Slot 3: K=5632
-export GGML_XDNA_XCLBIN_PATH_3=~/xclbin/k5632.xclbin
-export GGML_XDNA_INSTR_PATH_3=~/xclbin/k5632_sequence.bin
-export GGML_XDNA_TILE_K3=5632
-export GGML_XDNA_TILE_M3=2048
-export GGML_XDNA_TILE_N3=64
-
-# Slot 4: K=14336
-export GGML_XDNA_XCLBIN_PATH_4=~/xclbin/k14336.xclbin
-export GGML_XDNA_INSTR_PATH_4=~/xclbin/k14336_sequence.bin
-export GGML_XDNA_TILE_K4=14336
-export GGML_XDNA_TILE_M4=2048
-export GGML_XDNA_TILE_N4=64
-
-# Skip matmuls smaller than this (M×N×K, default 32768)
 export GGML_XDNA_MIN_N=2
 ```
 
-> **GGML_XDNA_MIN_N=2**: This sets the minimum N dimension before falling back to CPU. Setting it very low (2) forces the NPU to attempt all matmuls, which can improve decode coverage. The default (32768 expressed as M×N×K) would skip small decode-phase matmuls.
+> **GGML_XDNA_MIN_N=2** forces the NPU to attempt all matmuls with N ≥ 2. Without it, very small decode-phase matmuls are skipped and fall to CPU.
 
-Source the file:
+Source after editing:
 ```bash
 source ~/.zshrc
 ```
 
 ---
 
-## 7. Verify
+## 7. Validate your setup
+
+Before running inference, use the preflight check script to confirm every prerequisite is met:
 
 ```bash
 cd /path/to/OllamaAMDNPU
-./build/bin/llama-cli -m models/your-model.gguf -p "Hello" -n 5
+bash tools/setup-check.sh
 ```
 
-On successful NPU init you should see lines like:
+The script checks each of the 6 areas above and gives you a clear pass/fail with a numbered list of what to fix:
+
 ```
-ggml_xdna: kernel ready — tile 2048×2048×64
-ggml_xdna: slot 2 ready — tile 2048×4096×64
-ggml_xdna: slot 3 ready — tile 2048×5632×64
-ggml_xdna: slot 4 ready — tile 2048×14336×64
+1. Hardware & kernel driver
+✔  /dev/accel/accel0 present (amdxdna driver loaded)
+✔  Current user can read /dev/accel/accel0
+
+2. XRT (Xilinx Runtime)
+✔  xrt-smi found (version: 2.21.75)
+✔  libxrt_coreutil.so found in ldconfig cache
+
+3. Locked memory limit
+✔  memlock is unlimited (hard: unlimited, soft: unlimited)
+
+4. llama.cpp build
+✔  llama-cli and llama-bench present in build/bin/
+✔  libggml-xdna.so present
+✔  libggml-vulkan.so present
+
+5. Environment variables
+✔  GGML_BACKEND_PATH=/path/to/build/bin/libggml-xdna.so
+✔  slot1 (K=2048): xclbin found
+✔  slot1: instruction file found
+✔  slot2 (K=4096): xclbin found
+...
+✔  4 xclbin slots configured
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+Summary:  17 passed  |  0 warnings  |  0 failed
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+All checks passed — you are ready to run NPU inference.
+
+Quick start:
+  ./build/bin/llama-cli -m models/<your-model>.gguf -p "Hello" -n 64
 ```
 
-If you see `ggml_xdna: init failed` — check the [Troubleshooting](Troubleshooting) page.
+If anything fails, the script prints the exact fix command under "What to do next". Fix the flagged items, re-run, and continue until all checks pass.
+
+If you see `ggml_xdna: init failed` during actual inference after all checks pass, see the [Troubleshooting](Troubleshooting) page.
