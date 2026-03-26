@@ -110,6 +110,24 @@ The fix adds `cached_m` and `cached_k` to `WeightEntry`. On each cache hit, the 
 
 ---
 
+## Why MIN_N=1 / MAX_N=1 for NPU decode (Phase 7)
+
+Single-token decode produces activations with N=1 (one token per forward pass). The original backend only offloaded ops where N ≥ 2 (prefill batches). Setting `MIN_N=1 MAX_N=1` restricts the NPU to exactly N=1, routing decode to the NPU while Vulkan picks up all prefill (N>1) automatically via the ggml scheduler. The decode xclbins use TILE_N=64 (minimum n=16 per AIE hardware constraint — n=8 was rejected by the kernel).
+
+NPU decode speed (43.7 t/s) matches Vulkan decode (41.6 t/s) while using dedicated XDNA2 silicon, leaving the iGPU free during generation.
+
+---
+
+## Why speculative decoding doesn't help (Phase 8)
+
+Speculative decoding batches multiple draft tokens through the target model in a single verification pass. Theoretically this should help — 44% acceptance rate with a 212 t/s Llama-3.2-1B draft model should yield measurable speedup.
+
+It didn't. The verification step is a prefill operation on the target model, processing `n_draft + 1` tokens as a batch. But this batch still reads the full KV cache from LPDDR5. The bandwidth demand per verification step is structurally the same as sequential single-token decoding spread across more tokens. When the bottleneck is memory bandwidth, not compute, batching doesn't help.
+
+This is the cleanest confirmation that 43.7 t/s is a hardware ceiling, not a software one.
+
+---
+
 ## What we tried that didn't work
 
 ### `llama-cli` for benchmarking

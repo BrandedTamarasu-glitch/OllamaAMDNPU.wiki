@@ -24,14 +24,16 @@ This fork offloads `GGML_OP_MUL_MAT` (the dominant operation in LLM inference) t
 | Metric | Value |
 |--------|-------|
 | Hardware | AMD Ryzen AI MAX 385 (XDNA2 / npu5) |
-| NPU vs CPU | 2–3× faster prefill at all context lengths |
-| NPU vs Vulkan | Vulkan is 40–200× faster but uses the iGPU |
-| NPU power advantage | ~22 W less SoC power than Vulkan, lower fan noise |
+| Best prefill | 930 t/s pp512 (Vulkan) |
+| Best decode | 43.7 t/s (NPU) — 11.7× over CPU |
+| Best efficiency | 0.947 J/tok NPU decode (vs 1.3 J/tok Vulkan) |
+| SoC power (Phase 7) | 41.5 W avg — 20% less than Vulkan-only |
+| Decode ceiling | 43.7 t/s — LPDDR5 bandwidth limit (Phase 8 confirmed) |
 | Models tested | Meta-Llama-3.1-8B-Instruct Q4_K_M |
 | Max context tested | 8,192 tokens (30 GiB RAM sufficient) |
 
-**When to use NPU:** the iGPU is busy (gaming/rendering/GPU compute), or thermal/noise matters.
-**When to use Vulkan:** maximum throughput and the GPU is idle.
+**Recommended config (Phase 7):** Vulkan prefill + NPU decode — best speed, best efficiency, no iGPU contention during decode.
+**Vulkan-only:** use when iGPU is idle and you only care about raw throughput.
 
 ---
 
