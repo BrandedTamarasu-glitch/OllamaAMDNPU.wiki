@@ -66,6 +66,16 @@ This means attention score computation (O(n²) in sequence length) always runs o
 
 ---
 
+## Why TILE_N=256 with 4 AIE columns?
+
+The original 1-column design used TILE_N=64 — the N output tile processed per NPU call. Moving to 4 columns (Phase 6) allows TILE_N=256: each of the 4 columns independently computes a 64-wide output strip and they run in parallel.
+
+The TILE_N increase is significant because it reduces the number of NPU dispatch calls per matmul — a 256-wide output strip covers 4× the work per xclbin invocation vs TILE_N=64. This gives +35–51% prefill throughput without changing the kernel arithmetic intensity.
+
+The `--n-aie-cols 4` flag to `whole_array.py` controls this. The companion parameters `m=64 k=64 n=64` are the per-AIE-core tile sizes (unchanged); TILE_N scales with n-aie-cols as `TILE_N = n * n_aie_cols`.
+
+---
+
 ## Why not upstream this to llama.cpp?
 
 The upstream llama.cpp project has an explicit AI Usage Policy in their `CONTRIBUTING.md` stating:
@@ -125,3 +135,33 @@ Setting `GGML_BACKEND_PATH=""` does not disable backend auto-discovery. An empty
 ### ubatch size 2048 for NPU
 
 Intuition was: larger ubatch → NPU tiles are better utilised (M fills up more). Reality: larger ubatch also means larger attention score matmuls on CPU (O(n²)), which take proportionally longer. Net effect is negative. Default ub=512 is optimal for this config.
+
+### `--alloc-scheme=basic-sequential` crashes K=2048 with 4 columns
+
+When building 4-column xclbins, using `--alloc-scheme=basic-sequential` aborts on K=2048 with:
+
+```
+Assertion 'targetModel.hasProperty(AIETargetModel::IsNPU)' failed (AIETargetCDODirect.cpp:149)
+```
+
+The K=4096/5632/14336 4-col builds succeed with `basic-sequential`. The K=2048 4-col build requires `--alloc-scheme=basic` instead. Root cause is not fully understood — likely the smaller K means fewer tiles and the sequential allocator hits an edge case in the CDO generator.
+
+### `aiecc --aie-generate-npu-insts` silently skips output for 4-col builds
+
+The `--aie-generate-npu-insts --npu-insts-name=<file>` flags to `aiecc` silently produce no output file for 4-column designs, even when "Compilation completed successfully" is printed and the xclbin is generated correctly. The xclbin itself is valid.
+
+The fix is to extract NPU instructions manually from the `.mlir.prj/input_with_addresses.mlir` that `aiecc` leaves behind:
+
+```bash
+source /path/to/mlir-aie-env/bin/activate
+
+aie-opt \
+    --aie-assign-runtime-sequence-bd-ids \
+    --aie-dma-to-npu \
+    build/aie_MxKxN.mlir.prj/input_with_addresses.mlir \
+    > /tmp/lowered.mlir
+
+aie-translate --aie-npu-to-binary -o insts.txt /tmp/lowered.mlir
+```
+
+This correctly produces the NPU instruction sequence. Note: `aie-opt` must be run with absolute input paths (shell variable expansion is unreliable when piping into `aie-translate` in the same command); split into two steps as shown.
