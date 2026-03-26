@@ -30,20 +30,19 @@ Tools: `llama-bench -r 1 --no-warmup`, `tools/bench-context.sh`, `tools/bench-po
 
 Measured via `tools/bench-power.sh` (pp=160, tg=30, hwmon3/power1_input sampled at 200ms intervals):
 
-| Backend | Avg SoC power | Decode t/s | Energy per token | Notes |
-|---------|--------------|------------|-----------------|-------|
-| NPU | 45.8 W | 4.1 t/s | **11.2 J/tok** | Dedicated XDNA2 silicon, no iGPU contention |
-| Vulkan | 67.9 W | 42.9 t/s | **1.6 J/tok** | 7× better J/tok due to much higher speed |
+| Backend | Prefill | Decode | Avg SoC power | Energy per token |
+|---------|---------|--------|--------------|-----------------|
+| NPU 1-col (Phase 5) | ~12 t/s | 4.1 t/s | 45.8 W | **11.2 J/tok** |
+| **NPU 4-col (Phase 6)** | 32.7 t/s | 3.6 t/s | 58.5 W | **16.2 J/tok** |
+| Vulkan | 632 t/s | 41.6 t/s | 52.2 W | **1.3 J/tok** |
 
 ### Key takeaways
 
-**Vulkan is 7× more energy-efficient per token.** Higher wattage is more than compensated by much faster decode — energy = watts ÷ tokens-per-second, so speed dominates.
+**Vulkan is 12× more energy-efficient per token.** Decode speed dominates J/tok — Vulkan is 11× faster on decode and only draws slightly more power.
 
-**NPU is NOT more energy-efficient per token.** This was verified experimentally and is the expected result: the NPU runs 10× slower on decode, which overwhelms the ~22 W power saving.
+**4-col NPU uses more power than 1-col.** All 4 AIE columns are active even during decode, raising idle NPU power from ~46 W to ~59 W. Since decode doesn't use the NPU (M=1, no xclbin covers single-token), the extra power gives no decode benefit — J/tok increases from 11.2 to 16.2.
 
 **NPU's real advantage is workload isolation.** It runs on dedicated XDNA2 silicon with no overlap with the Radeon iGPU. When the iGPU is under load (gaming, rendering, Vulkan compute), the NPU continues inference without contention. The Vulkan backend competes for the same iGPU that other workloads use.
-
-**Thermal advantage.** ~22 W less SoC power means significantly lower fan speeds during long inference sessions. On fanless or thermally-constrained systems this matters.
 
 ---
 
