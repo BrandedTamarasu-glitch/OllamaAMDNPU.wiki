@@ -112,6 +112,29 @@ Reports prefill t/s, decode t/s, average SoC power (PPT in watts), and energy pe
 
 ---
 
+## NPU Mode Toggle (Phase 12)
+
+Two xclbin configurations are available for different workloads:
+
+| Mode | Micro-tile | TILE_N | Best for |
+|------|-----------|--------|----------|
+| `prefill` (default) | 64×64×64 | 256 | Prompt processing (batch N > 1) |
+| `decode` | 128×128×16 | 64 | Single-token generation |
+
+Switch between them at the shell:
+
+```bash
+npu-mode decode    # switch to 128×128×16 decode tiles
+npu-mode prefill   # switch back to 4-col prefill tiles (default)
+npu-mode           # print current mode
+```
+
+The toggle sources `~/.npu-decode.env` or `~/.npu-prefill.env`, which set all 4 xclbin slot paths and tile dimensions. Default at shell startup is `prefill`.
+
+> **Why not load both sets simultaneously?** The `find_slot` logic picks the best-fit slot by tile_n. With both loaded, decode slots (tile_n=64) would steal small-batch prefill dispatches (N < 256) from the prefill xclbins, silently degrading prefill throughput. A toggle avoids this interference.
+
+---
+
 ## Switching backends
 
 ### Force Vulkan only (NPU disabled)

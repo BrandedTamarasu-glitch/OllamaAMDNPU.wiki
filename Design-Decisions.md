@@ -207,3 +207,46 @@ Result: no measurable effect. The bo_b sync cost (134 µs, 12% of dispatch time)
 ### Larger TILE_M xclbins (Phase 11)
 
 Built M=4096 and M=14336 xclbins to reduce dispatch count by 2× and 7× respectively. Zero throughput change — the NPU is compute-bound, not dispatch-bound. See "Why larger TILE_M doesn't help" above.
+
+---
+
+## Why 128×128×16 micro-tiles (Phase 12)
+
+Phase 12 swept 7 AIE micro-tile configurations for the decode path. The default 64×64×16 tiles use only 33% of each core's 64 KB SRAM — leaving headroom for larger tiles.
+
+The winning config (128×128×16) uses 86% SRAM and delivers +23% decode throughput. The mechanism is not more compute per tile (which is what larger TILE_M attempted in Phase 11) but **fewer DMA setup instructions within the AIE array**. The NPU instruction count dropped from 2,580 to 1,292 — each DMA transfer moves more data, requiring fewer transfers total.
+
+Crucially, only the **symmetric** doubling (both m and k) helps. Doubling m alone (128×64×16) or k alone (64×128×16) actually degraded performance by 12%, despite using more SRAM. The asymmetric configs generate longer instruction sequences due to unbalanced DMA patterns.
+
+Bank-aware allocation (`--alloc-scheme=basic-sequential`) showed no difference vs the default allocator at this tile size.
+
+---
+
+## Why separate prefill and decode xclbin sets
+
+Phase 12 introduced decode-specific xclbins (TILE_N=64, 128×128×16 micro-tiles) alongside the existing prefill xclbins (TILE_N=256, 64×64×64 micro-tiles). Rather than loading both sets simultaneously, a `npu-mode` shell toggle switches between them.
+
+The reason: `find_slot` picks the best-fit slot by tile_n. With both sets loaded, decode slots (tile_n=64) would steal small-batch prefill dispatches (N < 256) from the 4-col prefill xclbins — the prefill xclbins only win when N ≥ 256, which is rare. This would silently degrade prefill throughput.
+
+A toggle is simpler, explicit, and avoids any mode interference.
+
+---
+
+## Why Q8_0 for decode benchmarks (Phase 12)
+
+Phase 12 used Meta-Llama-3-8B-Instruct Q8_0 instead of the Q4_K_M used in earlier phases. The NPU pipeline quantises all weights to int8 regardless of source format: Q4_K_M goes through Q4→F32→int8 (double quantisation), while Q8_0 goes through Q8→F32→int8 (near-lossless). Q8_0 isolates the NPU tile geometry effect from double-quantisation noise, giving cleaner benchmark signal.
+
+### Asymmetric micro-tile configs that didn't work (Phase 12)
+
+| Config | Micro-tile | SRAM | Avg GFLOPS | vs Baseline |
+|--------|-----------|------|------------|-------------|
+| A | 128×64×16 | 58% | 1,315 | −12% |
+| B | 64×128×16 | 49% | 1,320 | −12% |
+| D | 64×256×16 | 80% | 1,308 | −13% |
+| E | 32×512×16 | 86% | 1,438 | −4% |
+
+The pattern: increasing only one dimension (m or k) while keeping the other small creates unbalanced DMA transfer patterns that generate more instructions, not fewer. The sweet spot is symmetric growth in both m and k until SRAM is ~85% full.
+
+### opt_perf=1 is a no-op with Peano/clang (Phase 12)
+
+The mlir-aie build system's `OPT_PERF_ENABLED` flag maps to `AIE_LOOP_FLATTEN` → `chess_flatten_loop`. Under the open-source Peano/clang compiler (`__AIECC__`), this macro is defined as empty. The Chess compiler that supports the pragma is proprietary (requires commercial Vitis license). This means no compiler-level loop optimisation is available without AMD's proprietary toolchain.

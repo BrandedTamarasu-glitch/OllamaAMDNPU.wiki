@@ -27,7 +27,7 @@ This fork offloads `GGML_OP_MUL_MAT` (the dominant operation in LLM inference) t
 | Best prefill | 530 t/s pp512 (Vulkan iGPU) |
 | Best decode | 44.09 t/s (Vulkan iGPU) |
 | NPU prefill (4-col) | 4.71 t/s pp512 (Phase 10) |
-| NPU decode | ~0.7 t/s (compute-bound) |
+| NPU decode (Phase 12, 128×128×16 tiles) | 1.40 t/s (+23% vs Phase 11) |
 | Vulkan power | 52.2 W avg, 1.3 J/tok decode |
 | Decode ceiling | 43.7 t/s — LPDDR5 bandwidth limit (Phase 8 confirmed) |
 | NPU AIE utilisation | 0.6% of theoretical peak (Phase 11) |
@@ -60,9 +60,11 @@ Everything else is upstream [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 ---
 
-## Project Status (Phase 11)
+## Project Status (Phase 12)
 
-All host-side NPU optimisations have been exhausted. The NPU is compute-bound at 0.6% AIE utilisation — further improvement requires kernel-level changes in mlir-aie (vectorised int8 MAC, DMA/compute overlap, larger per-core tiles), not host-side llama.cpp changes.
+All host-side NPU optimisations have been exhausted. Phase 12 demonstrated that **micro-tile geometry** (per-AIE-core tile size) is a more productive optimisation axis than host-side dispatch reduction — doubling m and k from 64 to 128 yielded +23% decode throughput (1.14 → 1.40 t/s) by halving the NPU instruction sequence length.
+
+The NPU is still compute-bound at <1% AIE utilisation. Further improvement requires kernel-level changes in mlir-aie (vectorised int8 MAC, DMA/compute overlap) or access to the proprietary Chess compiler for loop-flattening optimisations.
 
 The backend remains a complete, working proof-of-concept for XDNA2 NPU dispatch in llama.cpp, and serves as a testbed for future kernel improvements.
 

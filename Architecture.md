@@ -51,7 +51,11 @@ This means **first-token latency is slightly higher** (weight quantisation + cac
 
 ## Tiling
 
-The NPU xclbin is compiled for a specific fixed tile size: `TILE_M × TILE_K × TILE_N`. For most slots this is `2048 × K × 256` (4-column).
+There are two levels of tiling in the NPU dispatch path:
+
+### Host-level tiling (TILE_M × TILE_K × TILE_N)
+
+The NPU xclbin is compiled for a specific fixed tile size: `TILE_M × TILE_K × TILE_N`. Prefill mode uses `2048 × K × 256` (4-column); decode mode uses `2048 × K × 64` (4-column, smaller N for single-token batches).
 
 Large matrices are tiled at the host level:
 
@@ -67,6 +71,18 @@ The N-outer, M-inner loop ordering (introduced in phase 3) gives better spatial 
 **Edge tiles** (where M or N doesn't divide evenly into tile size) are zero-padded to the tile boundary on input and the padding is masked on output.
 
 > **Phase 11 finding:** Larger TILE_M values (4096, 14336) were tested to reduce dispatch count. They had no effect on throughput because the AIE kernel tiles M internally across 4 rows of cores regardless of host-side tile size. Total MACs are identical.
+
+### AIE-level micro-tiling (m × k × n)
+
+Within each xclbin, the `whole_array` kernel distributes work across AIE cores using micro-tiles of size `m × k × n`. Each AIE2P core has **64 KB of data memory (SRAM)** which constrains the micro-tile size:
+
+```
+SRAM budget: 2 × (m×k + k×n + m×n×4) + 3328 (stack) ≤ 65536
+```
+
+The `×4` on the C buffer accounts for int32 accumulation (4 bytes vs 1 byte for int8 A/B). Double-buffering (×2) enables ping-pong DMA overlap.
+
+Phase 12 discovered that **micro-tile geometry has a larger impact than host-side dispatch count**. The optimal decode micro-tile is **128×128×16** (86% SRAM utilisation), which halves the NPU instruction sequence length vs the default 64×64×16 and yields +23% decode throughput. Asymmetric configurations (128×64, 64×128, 64×256) performed worse despite similar SRAM usage — the symmetric doubling produces the most compact instruction sequence.
 
 ---
 
@@ -140,7 +156,7 @@ For LLaMA-3.1-8B at pp=512, roughly 70–75% of the heavy matmul compute goes to
 
 ---
 
-## NPU Compute Bottleneck (Phase 11)
+## NPU Compute Bottleneck (Phase 11–12)
 
 The AIE kernel achieves 2.93 GOPS on int8 matmul — 0.6% of the 480 GOPS theoretical peak (4 cols × 5 cores × 16 int8 lanes × 1.5 GHz). The bottleneck is inside the AIE kernel, not host-side dispatch:
 
@@ -152,3 +168,5 @@ The AIE kernel achieves 2.93 GOPS on int8 matmul — 0.6% of the 480 GOPS theore
 | bo_c readback | 5 µs | 0.4% |
 
 Kernel compute dominates. Reducing dispatches from 14 to 2 per matmul (via TILE_M=14336) changed nothing — total MACs are identical.
+
+Phase 12 showed that the kernel-internal instruction sequence is a key factor: 128×128×16 micro-tiles reduce the instruction count from 2,580 to 1,292, yielding +23% decode throughput. This is the first confirmed path to improving AIE utilisation without modifying the kernel source code.

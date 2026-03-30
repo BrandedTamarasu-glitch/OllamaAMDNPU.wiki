@@ -17,12 +17,14 @@ Tools: `llama-bench -r 1 --no-warmup`, `tools/bench-context.sh`, `tools/bench-po
 | **Vulkan (Phase 7, ngl=99)** | **930 t/s** | — | — | — | **44 t/s** |
 | NPU 4-col (Phase 9 restored) | 12.2 t/s | 18.4 t/s | — | — | 0.65 t/s |
 | **NPU 4-col + Phase 10 bo_a cache** | **4.71 t/s** ¹ | — | — | — | **~0.7 t/s** |
+| **NPU decode (Phase 12, 128×128×16)** | — | — | — | — | **1.40 t/s** ² |
 
 ### Notes
 
 - ¹ **Phase 10 NPU-only measurement** (Vulkan hidden, `MIN_N=2`, `ngl=0`). The lower pp512 number vs Phase 6/9 reflects pure NPU isolation — earlier measurements included mixed CPU/NPU scheduling effects.
+- ² **Phase 12 decode measurement**: Meta-Llama-3-8B-Instruct Q8_0, NPU-only (`GGML_VK_DISABLE=1`), ngl=0, 32 tokens, 3 reps. Uses optimised 128×128×16 micro-tiles (vs baseline 64×64×16). +23% improvement from halving the NPU instruction sequence length.
 - **Phase 9 correction:** Phase 7 originally claimed 43.84 t/s "NPU decode". This was Vulkan decode — `llama-bench` defaults to `ngl=99`, routing all operations to the GPU. The `GGML_VK_DISABLE=1` confirmation was also invalid (that env var does not disable Vulkan in this build). See [Phase 9 changelog](https://brandedtamarasu-glitch.github.io/OllamaAMDNPU/xdna-npu/phase9.html).
-- **NPU decode is 0.65–0.7 t/s** — physics-limited by kernel compute time (733 µs per dispatch × 704 dispatches/token).
+- **NPU decode is 0.65–0.7 t/s** with default 64×64 micro-tiles, improving to **1.40 t/s** with Phase 12's 128×128×16 tiles. Still compute-bound at <1% AIE utilisation.
 - **Phase 6 (4-col NPU, TILE_N=256)** uses all 4 AIE columns in parallel: +35–51% prefill over Phase 5.
 - **NPU degrades at longer context** because attention score matmuls (K=seq_len, variable) don't match any compiled xclbin — they fall to CPU.
 - **8k context is viable**: KV cache ≈ 1 GiB + model ≈ 4.6 GiB → 30 GiB system RAM is sufficient.
@@ -67,7 +69,7 @@ Future paths: fp8/int8 KV cache (reduces KV read volume), MLA-architecture model
 
 ---
 
-## NPU compute ceiling (Phase 10–11)
+## NPU compute ceiling (Phase 10–12)
 
 **All host-side NPU optimisations are exhausted.** The bottleneck is AIE kernel compute, not dispatch overhead.
 
@@ -80,15 +82,32 @@ The int8 matmul kernel achieves **2.93 GOPS** on a theoretical peak of **480 GOP
 | TILE_M=4096 xclbins (halve dispatches) | +20–30% | No change (4.56 t/s) |
 | TILE_M=14336 xclbins (7× fewer dispatches) | +30–35% | No change (4.60 t/s) |
 | xrt::runlist batch dispatch | <1% theoretical | Researched, not tested (compute-bound) |
+| **Phase 12: micro-tile 128×128×16** | **Reduce AIE instruction count** | **+23% decode (1.14 → 1.40 t/s)** |
 
-Reducing dispatch count by 7× had zero effect because total MACs are identical — a single M=14336 dispatch performs the same work as seven M=2048 dispatches. The AIE kernel tiles M internally.
+Reducing host-side dispatch count by 7× had zero effect — total MACs are identical. But Phase 12 showed that **AIE-side micro-tile geometry** is a productive axis: doubling both m and k from 64 to 128 halved the NPU instruction sequence (1,292 vs 2,580 instructions) while staying within the 64 KB SRAM budget at 86% utilisation.
+
+### Micro-tile sweep results (Phase 12)
+
+7 configurations tested on standalone `whole_array.exe` (M=2048, K=4096, N=64, 4-col):
+
+| Micro-tile (m×k×n) | SRAM | Avg GFLOPS | vs Baseline |
+|---------------------|------|------------|-------------|
+| 64×64×16 (baseline) | 33% | 1,495 | — |
+| 128×64×16 | 58% | 1,315 | −12% |
+| 64×128×16 | 49% | 1,320 | −12% |
+| **128×128×16** | **86%** | **1,833** | **+23%** |
+| 64×256×16 | 80% | 1,308 | −13% |
+| 32×512×16 | 86% | 1,438 | −4% |
+| 128×128×16 (bank-aware) | 86% | 1,835 | +23% |
+
+Key insight: the dominant factor is NPU instruction count (DMA setup overhead within the AIE array), not compute-per-byte ratio. Only the symmetric doubling (m=128, k=128) reduces instructions; asymmetric configs increase them.
 
 ### What would move the needle
 
 Further NPU improvement requires **kernel-level changes in mlir-aie**:
 - Vectorised int8 MAC (fully utilise 16-wide SIMD lanes)
 - DMA/compute overlap (deeper FIFO pipelines to hide DMA latency)
-- Larger per-core tiles (reduce DMA overhead vs compute)
+- Proprietary Chess compiler access (`opt_perf=1` is a no-op under Peano/clang — `AIE_LOOP_FLATTEN` compiles to empty)
 - Dedicated LLaMA-optimised int8 kernel (vs general-purpose `whole_array`)
 - AMD official Ryzen AI SDK kernels (not currently compatible with XRT dispatch model)
 
