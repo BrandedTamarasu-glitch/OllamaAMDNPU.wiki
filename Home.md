@@ -24,16 +24,21 @@ This fork offloads `GGML_OP_MUL_MAT` (the dominant operation in LLM inference) t
 | Metric | Value |
 |--------|-------|
 | Hardware | AMD Ryzen AI MAX 385 (XDNA2 / npu5) |
-| Best prefill | 930 t/s pp512 (Vulkan) |
-| Best decode | 43.7 t/s (NPU) — 11.7× over CPU |
-| Best efficiency | 0.947 J/tok NPU decode (vs 1.3 J/tok Vulkan) |
-| SoC power (Phase 7) | 41.5 W avg — 20% less than Vulkan-only |
+| Best prefill | 530 t/s pp512 (Vulkan iGPU) |
+| Best decode | 44.09 t/s (Vulkan iGPU) |
+| NPU prefill (4-col) | 4.71 t/s pp512 (Phase 10) |
+| NPU decode | ~0.7 t/s (compute-bound) |
+| Vulkan power | 52.2 W avg, 1.3 J/tok decode |
 | Decode ceiling | 43.7 t/s — LPDDR5 bandwidth limit (Phase 8 confirmed) |
+| NPU AIE utilisation | 0.6% of theoretical peak (Phase 11) |
 | Models tested | Meta-Llama-3.1-8B-Instruct Q4_K_M |
 | Max context tested | 8,192 tokens (30 GiB RAM sufficient) |
 
-**Recommended config (Phase 7):** Vulkan prefill + NPU decode — best speed, best efficiency, no iGPU contention during decode.
-**Vulkan-only:** use when iGPU is idle and you only care about raw throughput.
+**Recommended config:** Use **Vulkan exclusively** (530 t/s prefill, 44 t/s decode). The NPU backend is a proof-of-concept for XDNA2 dispatch and does not provide competitive throughput with the current mlir-aie int8 matmul kernel (0.6% AIE utilisation).
+
+**Use NPU when:** The iGPU is busy (gaming, rendering, GPU compute) — NPU runs on dedicated XDNA2 silicon with no GPU contention.
+
+> **Phase 9 correction:** Earlier wiki versions claimed 43.7 t/s "NPU decode" in Phase 7. This was Vulkan decode (`llama-bench` defaults to `ngl=99`). Actual NPU decode is ~0.7 t/s. See [Phase 9 changelog](https://brandedtamarasu-glitch.github.io/OllamaAMDNPU/xdna-npu/phase9.html).
 
 ---
 
@@ -46,12 +51,23 @@ ggml/src/ggml-xdna/        ← XDNA2 NPU backend (all new code)
 tools/
   bench-power.sh           ← SoC power measurement (NPU vs Vulkan)
   bench-context.sh         ← prefill throughput across context lengths
+  setup-check.sh           ← preflight environment validation
+  env-template.sh          ← environment variable template
+docs/xdna-npu/             ← phase-by-phase changelog (HTML)
 ```
 
 Everything else is upstream [llama.cpp](https://github.com/ggml-org/llama.cpp).
 
 ---
 
+## Project Status (Phase 11)
+
+All host-side NPU optimisations have been exhausted. The NPU is compute-bound at 0.6% AIE utilisation — further improvement requires kernel-level changes in mlir-aie (vectorised int8 MAC, DMA/compute overlap, larger per-core tiles), not host-side llama.cpp changes.
+
+The backend remains a complete, working proof-of-concept for XDNA2 NPU dispatch in llama.cpp, and serves as a testbed for future kernel improvements.
+
+---
+
 ## AI Assistance
 
-This project was designed and implemented with the assistance of **Claude Sonnet 4.6** (`claude-sonnet-4-6`) by [Anthropic](https://www.anthropic.com), accessed via [Claude Code](https://claude.ai/code). AI assistance covered backend architecture, XRT dispatch design, tile loop optimisation, performance debugging, benchmarking tooling, and documentation.
+This project was designed and implemented with the assistance of **Claude Sonnet 4.6** and **Claude Opus 4.6** by [Anthropic](https://www.anthropic.com), accessed via [Claude Code](https://claude.ai/code). AI assistance covered backend architecture, XRT dispatch design, tile loop optimisation, performance debugging, xclbin build experimentation, benchmarking tooling, and documentation.

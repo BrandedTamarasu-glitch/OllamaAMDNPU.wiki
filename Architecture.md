@@ -45,11 +45,13 @@ Scale factors are stored alongside the int8 data. After NPU accumulation produce
 
 This means **first-token latency is slightly higher** (weight quantisation + cache population), but all subsequent tokens benefit from cached weights.
 
+> **Double quantisation note (Phase 10 audit):** Q4_K_M weights go through Q4→F32→int8. The intermediate F32 step is required because ggml's dequant functions (`dequantize_row_*`) only produce F32. Direct Q4→int8 would require custom dequant paths for each quant type. The additional quantisation error from F32→int8 is negligible at Q4 precision levels.
+
 ---
 
 ## Tiling
 
-The NPU xclbin is compiled for a specific fixed tile size: `TILE_M × TILE_K × TILE_N`. For most slots this is `2048 × K × 64`.
+The NPU xclbin is compiled for a specific fixed tile size: `TILE_M × TILE_K × TILE_N`. For most slots this is `2048 × K × 256` (4-column).
 
 Large matrices are tiled at the host level:
 
@@ -63,6 +65,21 @@ for n_tile in range(0, N, TILE_N):        # outer loop
 The N-outer, M-inner loop ordering (introduced in phase 3) gives better spatial locality for row-major weight access and improved throughput over the original M-outer order.
 
 **Edge tiles** (where M or N doesn't divide evenly into tile size) are zero-padded to the tile boundary on input and the padding is masked on output.
+
+> **Phase 11 finding:** Larger TILE_M values (4096, 14336) were tested to reduce dispatch count. They had no effect on throughput because the AIE kernel tiles M internally across 4 rows of cores regardless of host-side tile size. Total MACs are identical.
+
+---
+
+## Weight Tile Pre-staging (Phase 10)
+
+Phase 10 introduced a lazily-populated cache of pre-staged XRT buffer objects (`WeightEntry::tile_bos`). Instead of copying weight tiles into a shared `bo_a` buffer on every dispatch:
+
+1. **Cache miss (first token):** A `host_only` BO is allocated via `group_id(3)`, populated with the quantised weight tile, and synced once.
+2. **Cache hit (all subsequent tokens):** The pre-staged BO is passed directly to the kernel with zero memcpy or sync.
+
+BOs are keyed by `(slot_idx << 32) | tile_row_index` and destroyed automatically when the weight cache entry is invalidated.
+
+This eliminated the per-dispatch 280 µs bo_a DMA cost and saved ~112 MB of pre-allocated buffer memory (the per-slot `bo_a` was removed from `XclbinSlot`). Measured impact: +3% prefill throughput — marginal, because kernel compute (733 µs, 63% of dispatch time) dominates.
 
 ---
 
@@ -80,19 +97,21 @@ This is why attention score matmuls always run on CPU — their K dimension equa
 
 ## XRT Buffer Management
 
-Each slot maintains a pair of pre-allocated XRT DMA buffers:
+Each slot maintains pre-allocated XRT DMA buffers:
 
-- **Input buffer**: holds the quantised A (activations) and B (weights) tile
-- **Output buffer**: receives the int32 accumulation result
+- **bo_b**: holds the quantised activation tile (synced per dispatch)
+- **bo_c**: receives the int32 accumulation result
+- **Weight tile BOs** (Phase 10): per-tile cached `host_only` BOs for weight data
 
-Buffers are allocated once at init and reused across all dispatch calls (no per-dispatch malloc). This requires unlimited memlock (`ulimit -l unlimited`) because XRT pins these pages in physical memory for DMA.
+Buffers are allocated once and reused across all dispatch calls (no per-dispatch malloc). This requires unlimited memlock (`ulimit -l unlimited`) because XRT pins these pages in physical memory for DMA.
 
 The dispatch sequence per tile:
-1. Copy quantised tile data into XRT input buffer (`xclSyncBO` host→device)
-2. Enqueue kernel run
-3. Wait for completion (`run.wait()` with configurable timeout)
-4. Copy result from output buffer (`xclSyncBO` device→host)
-5. Dequantise result into the ggml output tensor
+1. Retrieve or create pre-staged weight BO (Phase 10 cache)
+2. Copy quantised activation tile into bo_b and sync (`xclSyncBO` host→device)
+3. Enqueue kernel run with bo_a (cached), bo_b, bo_c
+4. Wait for completion (`run.wait()` with configurable timeout)
+5. Copy result from bo_c (`xclSyncBO` device→host)
+6. Dequantise result into the ggml output tensor
 
 ---
 
@@ -118,3 +137,18 @@ This means:
 | All non-MUL_MAT ops | Only MUL_MAT is dispatched to NPU |
 
 For LLaMA-3.1-8B at pp=512, roughly 70–75% of the heavy matmul compute goes to the NPU. At pp=8192, the variable-K attention matmuls (O(n²) in sequence length) dominate and the NPU fraction shrinks.
+
+---
+
+## NPU Compute Bottleneck (Phase 11)
+
+The AIE kernel achieves 2.93 GOPS on int8 matmul — 0.6% of the 480 GOPS theoretical peak (4 cols × 5 cores × 16 int8 lanes × 1.5 GHz). The bottleneck is inside the AIE kernel, not host-side dispatch:
+
+| Dispatch component | Time (K=4096) | % of total |
+|-------------------|---------------|------------|
+| bo_a DMA (weight) | ~~280 µs~~ → 0 (Phase 10) | ~~24%~~ → 0% |
+| bo_b sync (activations) | 134 µs | 12% |
+| Kernel compute | 733 µs | **63%** |
+| bo_c readback | 5 µs | 0.4% |
+
+Kernel compute dominates. Reducing dispatches from 14 to 2 per matmul (via TILE_M=14336) changed nothing — total MACs are identical.

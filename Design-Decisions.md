@@ -37,6 +37,16 @@ On the first token (prefill), all weights are quantised and cached. Every subseq
 
 ---
 
+## Why weight tile pre-staging (Phase 10)?
+
+Phase 9 profiling showed 280 µs per-dispatch bo_a DMA cost (8 MB weight tile copy + sync). Since weights don't change between tokens, this DMA was redundant after the first token.
+
+Phase 10 replaced the per-dispatch `bo_a` with a lazily-populated cache of pre-staged XRT buffer objects (`WeightEntry::tile_bos`). On first use, a `host_only` BO is allocated, populated, and synced once. All subsequent tokens reuse the BO with zero DMA cost.
+
+The measured gain was only +3% (280 µs is 24% of dispatch time, but kernel compute at 733 µs / 63% dominates). However, it also eliminated ~112 MB of pre-allocated buffer memory and simplified the dispatch path. Kept for cleanliness.
+
+---
+
 ## Why N-outer, M-inner tile loop?
 
 The original tile loop was M-outer, N-inner. Changing to N-outer, M-inner gave a 15–28% prefill throughput improvement (measured in Phase 3). The reason: weight matrix rows (the N dimension in the output) are stored contiguously in memory. Iterating N in the outer loop keeps the weight tile access pattern sequential, reducing cache misses as we walk through the full K dimension for each N strip.
@@ -76,13 +86,23 @@ The `--n-aie-cols 4` flag to `whole_array.py` controls this. The companion param
 
 ---
 
+## Why larger TILE_M doesn't help (Phase 11)
+
+Phase 11 tested TILE_M=4096 and TILE_M=14336 xclbins to reduce dispatch count. With M=14336, a single FFN gate_proj matmul requires just 2 dispatches instead of 14. Expected: 30–35% throughput gain.
+
+**Actual: zero effect.** All configurations produced ~4.5–4.7 t/s. The AIE kernel tiles M internally across 4 rows of cores regardless of host-side tile size. Total MACs (M × K × N) are identical whether you dispatch 1 large tile or 7 small ones. The NPU is compute-bound at 0.6% AIE utilisation, not dispatch-bound.
+
+This was the key Phase 11 discovery — it disproved the Phase 9 projection that pre-staging + dispatch reduction could reach ~15 t/s. That projection assumed per-dispatch overhead was the bottleneck. In reality, kernel compute (733 µs, 63% of dispatch time) dominates everything else.
+
+---
+
 ## Why not upstream this to llama.cpp?
 
 The upstream llama.cpp project has an explicit AI Usage Policy in their `CONTRIBUTING.md` stating:
 
 > "We do not accept contributions that are predominantly AI-generated without substantial human review, testing, and validation."
 
-This backend was designed and implemented with extensive AI assistance (Claude Sonnet 4.6). While the human author validated correctness and performance, the implementation effort was predominantly AI-driven. Submitting it upstream would violate their stated policy.
+This backend was designed and implemented with extensive AI assistance (Claude Sonnet 4.6 and Claude Opus 4.6). While the human author validated correctness and performance, the implementation effort was predominantly AI-driven. Submitting it upstream would violate their stated policy.
 
 The fork model is therefore correct: this lives as a separate maintained fork. Upstream llama.cpp improvements can be periodically merged in (the `upstream` remote tracks `ggml-org/llama.cpp`).
 
@@ -108,13 +128,7 @@ However, a subtle OOB bug existed in the original implementation: `WeightEntry` 
 
 The fix adds `cached_m` and `cached_k` to `WeightEntry`. On each cache hit, the stored dimensions are compared against the current call's M and K. A mismatch erases the entry and triggers re-quantisation. In normal single-model inference the stale path is never hit — but it's now safe if it ever is.
 
----
-
-## Why MIN_N=1 / MAX_N=1 for NPU decode (Phase 7)
-
-Single-token decode produces activations with N=1 (one token per forward pass). The original backend only offloaded ops where N ≥ 2 (prefill batches). Setting `MIN_N=1 MAX_N=1` restricts the NPU to exactly N=1, routing decode to the NPU while Vulkan picks up all prefill (N>1) automatically via the ggml scheduler. The decode xclbins use TILE_N=64 (minimum n=16 per AIE hardware constraint — n=8 was rejected by the kernel).
-
-NPU decode speed (43.7 t/s) matches Vulkan decode (41.6 t/s) while using dedicated XDNA2 silicon, leaving the iGPU free during generation.
+> **LoRA caveat (Phase 10 audit):** If LoRA adapters modify weight tensors in-place without changing the pointer, the cache could serve stale quantised weights. The current backend does not support LoRA, so this is documented as a known limitation rather than a bug.
 
 ---
 
@@ -183,3 +197,13 @@ aie-translate --aie-npu-to-binary -o insts.txt /tmp/lowered.mlir
 ```
 
 This correctly produces the NPU instruction sequence. Note: `aie-opt` must be run with absolute input paths (shell variable expansion is unreliable when piping into `aie-translate` in the same command); split into two steps as shown.
+
+### bo_b sync deduplication (Phase 11)
+
+Hypothesis: the same activation BO is synced once per dispatch, but multiple M-tile dispatches for the same N-tile share the same activation data. Deduplicating syncs (sync once per N-tile batch instead of per dispatch) should save ~6 × 134 µs per 7-tile batch.
+
+Result: no measurable effect. The bo_b sync cost (134 µs, 12% of dispatch time) is dwarfed by kernel compute (733 µs, 63%). Even eliminating it entirely wouldn't change throughput meaningfully.
+
+### Larger TILE_M xclbins (Phase 11)
+
+Built M=4096 and M=14336 xclbins to reduce dispatch count by 2× and 7× respectively. Zero throughput change — the NPU is compute-bound, not dispatch-bound. See "Why larger TILE_M doesn't help" above.

@@ -14,13 +14,16 @@ Tools: `llama-bench -r 1 --no-warmup`, `tools/bench-context.sh`, `tools/bench-po
 | NPU 1-col (Phase 5, ub=512) | 10.2 t/s | 12.9 t/s | 11.7 t/s | 8.9 t/s | ~4.1 t/s |
 | NPU 4-col (Phase 6, ub=512) | 13.7 t/s | 19.5 t/s | 16.2 t/s | 10.9 t/s | ~4.1 t/s |
 | Vulkan iGPU (KHR_coopmat, ngl=99) | 833 t/s | 783 t/s | 696 t/s | 609 t/s | ~43 t/s |
-| **Phase 7: Vulkan prefill + NPU decode** | **930 t/s** | — | — | — | **43.7 t/s** |
+| **Vulkan (Phase 7, ngl=99)** | **930 t/s** | — | — | — | **44 t/s** |
+| NPU 4-col (Phase 9 restored) | 12.2 t/s | 18.4 t/s | — | — | 0.65 t/s |
+| **NPU 4-col + Phase 10 bo_a cache** | **4.71 t/s** ¹ | — | — | — | **~0.7 t/s** |
 
 ### Notes
 
-- **Phase 7** routes prefill to Vulkan (930 t/s pp512) and decode to the NPU via `MIN_N=1 MAX_N=1`. NPU handles 100% of decode — confirmed by disabling Vulkan (`GGML_VK_DISABLE=1`), decode stays at 42.90 t/s unchanged.
-- **Phase 6 (4-col, TILE_N=256)** uses all 4 AIE columns in parallel: +35–51% prefill over Phase 5.
-- **NPU is 3–5× faster than CPU** at all context lengths. Peak at pp=2048 — full XDNA2 tile utilisation.
+- ¹ **Phase 10 NPU-only measurement** (Vulkan hidden, `MIN_N=2`, `ngl=0`). The lower pp512 number vs Phase 6/9 reflects pure NPU isolation — earlier measurements included mixed CPU/NPU scheduling effects.
+- **Phase 9 correction:** Phase 7 originally claimed 43.84 t/s "NPU decode". This was Vulkan decode — `llama-bench` defaults to `ngl=99`, routing all operations to the GPU. The `GGML_VK_DISABLE=1` confirmation was also invalid (that env var does not disable Vulkan in this build). See [Phase 9 changelog](https://brandedtamarasu-glitch.github.io/OllamaAMDNPU/xdna-npu/phase9.html).
+- **NPU decode is 0.65–0.7 t/s** — physics-limited by kernel compute time (733 µs per dispatch × 704 dispatches/token).
+- **Phase 6 (4-col NPU, TILE_N=256)** uses all 4 AIE columns in parallel: +35–51% prefill over Phase 5.
 - **NPU degrades at longer context** because attention score matmuls (K=seq_len, variable) don't match any compiled xclbin — they fall to CPU.
 - **8k context is viable**: KV cache ≈ 1 GiB + model ≈ 4.6 GiB → 30 GiB system RAM is sufficient.
 
@@ -28,28 +31,26 @@ Tools: `llama-bench -r 1 --no-warmup`, `tools/bench-context.sh`, `tools/bench-po
 
 ## Power and energy efficiency
 
-Measured via `tools/bench-power.sh` (hwmon3/power1_input sampled at 200ms intervals):
+Measured via `tools/bench-power.sh` (hwmon auto-detected, sampled at 200ms intervals):
 
 | Backend | Prefill | Decode | Avg SoC power | J/tok (decode) |
 |---------|---------|--------|--------------|----------------|
 | NPU 1-col (Phase 5) | ~12 t/s | 4.1 t/s | 45.8 W | 11.2 J/tok |
 | NPU 4-col (Phase 6) | 32.7 t/s | 3.6 t/s | 58.5 W | 16.2 J/tok |
 | Vulkan only | 632 t/s | 41.6 t/s | 52.2 W | 1.3 J/tok |
-| **Phase 7 (Vulkan prefill + NPU decode)** | **930 t/s** | **43.7 t/s** | **41.5 W** | **0.947 J/tok** |
+| Vulkan (Phase 7) | 930 t/s | 44 t/s | 41.5 W | 0.947 J/tok |
 
 ### Key takeaways
 
-**Phase 7 beats Vulkan on both speed and efficiency.** NPU decode is slightly faster (43.7 vs 41.6 t/s) and uses 20% less power (41.5 W vs 52.2 W). XDNA2 silicon is more power-efficient than the iGPU for single-token generation.
+**Vulkan is the best option for both speed and efficiency.** 530 t/s prefill, 44 t/s decode, with the lowest J/tok at 0.947 (Phase 7 measurement).
 
-**4-col NPU (Phase 6) has worse J/tok than 1-col (Phase 5).** All 4 AIE columns stay active even during decode where M=1 and no xclbin fires. Extra idle power raises J/tok from 11.2 to 16.2.
-
-**NPU's real advantage is workload isolation.** Dedicated XDNA2 silicon — no iGPU contention when gaming, rendering, or running Vulkan compute alongside inference.
+**NPU's real advantage is workload isolation.** Dedicated XDNA2 silicon — no iGPU contention when gaming, rendering, or running Vulkan compute alongside inference. But at 0.6% AIE utilisation, NPU throughput (~4.7 t/s prefill, ~0.7 t/s decode) is not competitive with either Vulkan or CPU.
 
 ---
 
-## Performance ceiling (Phase 8)
+## Vulkan decode ceiling (Phase 8)
 
-**43.7 t/s is the hard ceiling** for decode on this hardware+model. All software-level approaches were exhausted:
+**43.7 t/s is the hard ceiling** for Vulkan decode on this hardware+model. All software-level approaches were exhausted:
 
 | Approach | Result | Root cause |
 |----------|--------|-----------|
@@ -66,14 +67,40 @@ Future paths: fp8/int8 KV cache (reduces KV read volume), MLA-architecture model
 
 ---
 
+## NPU compute ceiling (Phase 10–11)
+
+**All host-side NPU optimisations are exhausted.** The bottleneck is AIE kernel compute, not dispatch overhead.
+
+The int8 matmul kernel achieves **2.93 GOPS** on a theoretical peak of **480 GOPS** (4 cols × 5 cores × 16 int8 lanes × 1.5 GHz) = **0.6% AIE utilisation**.
+
+| Approach | Expected gain | Actual result |
+|----------|---------------|---------------|
+| Phase 10: bo_a DMA elimination (weight pre-staging) | −24% dispatch time | +3% prefill, 112 MB memory saved |
+| bo_b sync deduplication | −12% dispatch time | No measurable effect |
+| TILE_M=4096 xclbins (halve dispatches) | +20–30% | No change (4.56 t/s) |
+| TILE_M=14336 xclbins (7× fewer dispatches) | +30–35% | No change (4.60 t/s) |
+| xrt::runlist batch dispatch | <1% theoretical | Researched, not tested (compute-bound) |
+
+Reducing dispatch count by 7× had zero effect because total MACs are identical — a single M=14336 dispatch performs the same work as seven M=2048 dispatches. The AIE kernel tiles M internally.
+
+### What would move the needle
+
+Further NPU improvement requires **kernel-level changes in mlir-aie**:
+- Vectorised int8 MAC (fully utilise 16-wide SIMD lanes)
+- DMA/compute overlap (deeper FIFO pipelines to hide DMA latency)
+- Larger per-core tiles (reduce DMA overhead vs compute)
+- Dedicated LLaMA-optimised int8 kernel (vs general-purpose `whole_array`)
+- AMD official Ryzen AI SDK kernels (not currently compatible with XRT dispatch model)
+
+---
+
 ## When to use NPU vs Vulkan
 
-**Use Vulkan only** when the iGPU is idle and you want maximum throughput.
+**Use Vulkan** for all inference workloads — it is 112× faster for prefill and 63× faster for decode.
 
-**Use Phase 7 (Vulkan prefill + NPU decode)** for everything else:
-- Best combined speed and power efficiency
-- iGPU busy with other workloads — NPU decode has zero iGPU contention
-- Thermal/noise matters — 41.5 W vs 52.2 W
+**Use NPU only when:**
+- The iGPU is busy (gaming, rendering, GPU compute) — NPU runs on dedicated XDNA2 silicon with zero iGPU contention
+- You're experimenting with XDNA2 kernel development or NPU dispatch patterns
 
 ---
 
