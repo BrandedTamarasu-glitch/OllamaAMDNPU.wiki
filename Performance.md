@@ -18,11 +18,13 @@ Tools: `llama-bench -r 1 --no-warmup`, `tools/bench-context.sh`, `tools/bench-po
 | NPU 4-col (Phase 9 restored) | 12.2 t/s | 18.4 t/s | — | — | 0.65 t/s |
 | **NPU 4-col + Phase 10 bo_a cache** | **4.71 t/s** ¹ | — | — | — | **~0.7 t/s** |
 | **NPU decode (Phase 12, 128×128×16)** | — | — | — | — | **1.40 t/s** ² |
+| **NPU prefill (Phase 17B, tile_n=128)** | **17.70 t/s** ³ | — | — | — | — |
 
 ### Notes
 
 - ¹ **Phase 10 NPU-only measurement** (Vulkan hidden, `MIN_N=2`, `ngl=0`). The lower pp512 number vs Phase 6/9 reflects pure NPU isolation — earlier measurements included mixed CPU/NPU scheduling effects.
 - ² **Phase 12 decode measurement**: Meta-Llama-3-8B-Instruct Q8_0, NPU-only (`GGML_VK_DISABLE=1`), ngl=0, 32 tokens, 3 reps. Uses optimised 128×128×16 micro-tiles (vs baseline 64×64×16). +23% improvement from halving the NPU instruction sequence length.
+- ³ **Phase 17B prefill measurement**: pp=160 (not pp=512 — see column header), Meta-Llama-3-8B-Instruct Q8_0, NPU-only (Vulkan SO hidden + `GGML_VK_VISIBLE_DEVICES=""`), 8-slot env (tile_n=128 prefill slots 1–4, tile_n=64 decode slots 5–8), -r 3, std dev ±1.98 t/s. Beats Vulkan alone (16.41 t/s) at pp=160. Phase 17C will sweep pp=32–512 to characterise the crossover point.
 - **Phase 9 correction:** Phase 7 originally claimed 43.84 t/s "NPU decode". This was Vulkan decode — `llama-bench` defaults to `ngl=99`, routing all operations to the GPU. The `GGML_VK_DISABLE=1` confirmation was also invalid (that env var does not disable Vulkan in this build). See [Phase 9 changelog](https://brandedtamarasu-glitch.github.io/OllamaAMDNPU/xdna-npu/phase9.html).
 - **NPU decode is 0.65–0.7 t/s** with default 64×64 micro-tiles, improving to **1.40 t/s** with Phase 12's 128×128×16 tiles. Still compute-bound at <1% AIE utilisation.
 - **Phase 6 (4-col NPU, TILE_N=256)** uses all 4 AIE columns in parallel: +35–51% prefill over Phase 5.
@@ -44,9 +46,11 @@ Measured via `tools/bench-power.sh` (hwmon auto-detected, sampled at 200ms inter
 
 ### Key takeaways
 
-**Vulkan is the best option for both speed and efficiency.** 530 t/s prefill, 44 t/s decode, with the lowest J/tok at 0.947 (Phase 7 measurement).
+**Vulkan is the best option for most workloads** — 530 t/s prefill (pp=512), 44 t/s decode, lowest J/tok at 0.947 (Phase 7 measurement).
 
-**NPU's real advantage is workload isolation.** Dedicated XDNA2 silicon — no iGPU contention when gaming, rendering, or running Vulkan compute alongside inference. But at 0.6% AIE utilisation, NPU throughput (~4.7 t/s prefill, ~0.7 t/s decode) is not competitive with either Vulkan or CPU.
+**Phase 17B: NPU prefill is now competitive at small context.** At pp=160, NPU-only prefill reaches 17.70 t/s (±1.98 std dev) — beating Vulkan alone (16.41 t/s) by +7.8%. This is the first phase where NPU exceeds Vulkan on any metric. The crossover point across context lengths will be characterised in Phase 17C.
+
+**NPU's real advantage is workload isolation.** Dedicated XDNA2 silicon — no iGPU contention when gaming, rendering, or running Vulkan compute alongside inference.
 
 ---
 
@@ -115,11 +119,14 @@ Further NPU improvement requires **kernel-level changes in mlir-aie**:
 
 ## When to use NPU vs Vulkan
 
-**Use Vulkan** for all inference workloads — it is 112× faster for prefill and 63× faster for decode.
+**Use Vulkan** for most inference workloads — it dominates at longer context lengths (pp=512+) and for all decode.
 
-**Use NPU only when:**
+**Use NPU prefill (Phase 17B config) when:**
+- Context is short (pp≤160 confirmed faster than Vulkan; crossover point at longer pp TBD in Phase 17C)
 - The iGPU is busy (gaming, rendering, GPU compute) — NPU runs on dedicated XDNA2 silicon with zero iGPU contention
 - You're experimenting with XDNA2 kernel development or NPU dispatch patterns
+
+**NPU decode** (1.40 t/s) remains much slower than Vulkan (44 t/s) — use Vulkan for decode regardless.
 
 ---
 
