@@ -25,12 +25,44 @@ Tools: `llama-bench -r 1 --no-warmup`, `tools/bench-context.sh`, `tools/bench-po
 
 - ¹ **Phase 10 NPU-only measurement** (Vulkan hidden, `MIN_N=2`, `ngl=0`). The lower pp512 number vs Phase 6/9 reflects pure NPU isolation — earlier measurements included mixed CPU/NPU scheduling effects.
 - ² **Phase 12 decode measurement**: Meta-Llama-3-8B-Instruct Q8_0, NPU-only (`GGML_VK_DISABLE=1`), ngl=0, 32 tokens, 3 reps. Uses optimised 128×128×16 micro-tiles (vs baseline 64×64×16). +23% improvement from halving the NPU instruction sequence length.
-- ³ **Phase 17B prefill measurement**: pp=160 (not pp=512 — see column header), Meta-Llama-3-8B-Instruct Q8_0, NPU-only (Vulkan SO hidden + `GGML_VK_VISIBLE_DEVICES=""`), 8-slot env (tile_n=128 prefill slots 1–4, tile_n=64 decode slots 5–8), -r 3, std dev ±1.98 t/s. Matches CPU-only prefill (17.12 t/s) — NPU viability confirmed for iGPU-busy scenarios. Vulkan prefill is ~790 t/s at pp=128 (Phase 17C). Phase 17C sweeps pp=32–512 to characterise the NPU vs CPU crossover.
+- ³ **Phase 17B prefill measurement**: pp=160 (not pp=512 — see column header), Meta-Llama-3-8B-Instruct Q8_0, NPU-only (Vulkan SO hidden + `GGML_VK_VISIBLE_DEVICES=""`), 8-slot env (tile_n=128 prefill slots 1–4, tile_n=64 decode slots 5–8), -r 3, std dev ±1.98 t/s. Matches CPU-only prefill (17.12 t/s) — NPU viability confirmed for iGPU-busy scenarios. See Phase 17C section below for full pp sweep.
 - **Phase 9 correction:** Phase 7 originally claimed 43.84 t/s "NPU decode". This was Vulkan decode — `llama-bench` defaults to `ngl=99`, routing all operations to the GPU. The `GGML_VK_DISABLE=1` confirmation was also invalid (that env var does not disable Vulkan in this build). See [Phase 9 changelog](https://brandedtamarasu-glitch.github.io/OllamaAMDNPU/xdna-npu/phase9.html).
 - **NPU decode is 0.65–0.7 t/s** with default 64×64 micro-tiles, improving to **1.40 t/s** with Phase 12's 128×128×16 tiles. Still compute-bound at <1% AIE utilisation.
 - **Phase 6 (4-col NPU, TILE_N=256)** uses all 4 AIE columns in parallel: +35–51% prefill over Phase 5.
 - **NPU degrades at longer context** because attention score matmuls (K=seq_len, variable) don't match any compiled xclbin — they fall to CPU.
 - **8k context is viable**: KV cache ≈ 1 GiB + model ≈ 4.6 GiB → 30 GiB system RAM is sufficient.
+
+---
+
+## Phase 17C: NPU prefill pp sweep (tile_n=128)
+
+NPU sweep with XDNA only (Vulkan SO hidden, `GGML_VK_VISIBLE_DEVICES=""`, -r 5, separate invocation per pp):
+
+| pp | NPU t/s (±std dev) | CPU t/s | NPU vs CPU |
+|---|---|---|---|
+| 32  | 3.20 ± 0.36  | 17.12 | −81.3% |
+| 64  | 6.14 ± 0.58  | 17.12 | −64.1% |
+| 128 | 21.58 ± 3.19 | 17.12 | **+26.0%** |
+| 256 | **24.48 ± 0.95** | 17.12 | **+43.0%** |
+| 512 | 23.35 ± 0.55 | 17.12 | **+36.4%** |
+
+CPU baseline: pp=160 measurement, assumed flat across this range (memory-bandwidth-bound).
+
+**NPU exceeds CPU at pp≥128.** Crossover estimated at ~pp90–100 (steep jump between pp64 and pp128 suggests slot-routing transition at N≥128 tiles). Peak: **24.48 t/s at pp=256**.
+
+Vulkan reference (clean env, -r 5):
+
+| pp | Vulkan t/s (±std dev) |
+|---|---|
+| 32  | 356.22 ± 0.47  |
+| 64  | 615.15 ± 0.94  |
+| 128 | 790.09 ± 0.84  |
+| 256 | 888.46 ± 1.26  |
+| 512 | 811.13 ± 1.76  |
+
+Vulkan is 35–111× faster — not the comparison target. NPU goal is CPU parity on dedicated silicon when the iGPU is busy.
+
+> **OOM note:** `llama-bench -p 32,64,128,256,512` with XDNA backend triggers OOM kill (exit 137) after pp=64. XRT context does not release resources between test iterations within one process. Workaround: separate invocation per pp value.
 
 ---
 
@@ -122,11 +154,12 @@ Further NPU improvement requires **kernel-level changes in mlir-aie**:
 
 **Use Vulkan** for all inference workloads where the iGPU is available — it is ~46× faster for prefill and ~30× faster for decode than CPU.
 
-**Use NPU prefill (Phase 17B config) when:**
-- The iGPU is busy (gaming, rendering, GPU compute) and you still want inference — NPU runs on dedicated XDNA2 silicon with zero iGPU contention, at CPU-parity speed (~17 t/s pp=160)
+**Use NPU prefill (Phase 17B/17C config) when:**
+- The iGPU is busy (gaming, rendering, GPU compute) and you still want inference — NPU runs on dedicated XDNA2 silicon with zero iGPU contention
+- Prompt length is **pp≥128**: NPU beats CPU by 26–43% in this range (Phase 17C: crossover ~pp90–100, peak 24.48 t/s at pp=256)
 - You're experimenting with XDNA2 kernel development or NPU dispatch patterns
 
-**NPU vs CPU** is the meaningful comparison: NPU prefill ≈ CPU prefill at pp=160. Phase 17C sweeps pp=32–512 to find where NPU exceeds CPU throughput.
+**NPU vs CPU** is the meaningful comparison. Phase 17C result: NPU exceeds CPU at pp≥128, below CPU at pp≤64. Vulkan is not the target.
 
 **NPU decode** (1.40 t/s Phase 12) is slower than CPU decode — decode on CPU or Vulkan.
 
